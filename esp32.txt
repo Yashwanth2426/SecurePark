@@ -1,0 +1,330 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <ESP32Servo.h>
+#include <mbedtls/md.h>
+
+// ================= WIFI =================
+const char* ssid     = "vivo V23e 5G";
+const char* password = "Nani1229";
+
+// ================= MQTT =================
+const char* mqtt_server     = "10.68.2.6";
+const int   mqtt_port       = 8883;
+const char* topic_command   = "parking/gate/command";
+const char* topic_sensors   = "parking/sensors";
+const char* client_id       = "ESP32_PARKING_01";
+const char* mqtt_user       = "esp32_device";
+const char* mqtt_password   = "2005";
+
+// ================= HMAC =================
+const char* hmac_secret = "securepark_hmac_key_2024";
+
+// ================= TLS CA CERT =================
+const char* ca_cert = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIIDwTCCAqmgAwIBAgIUWypyDld/bdPFzL+FkjN7XhxZB90wDQYJKoZIhvcNAQEL
+BQAwcDELMAkGA1UEBhMCSU4xEjAQBgNVBAgMCVRlbGFuZ2FuYTESMBAGA1UEBwwJ
+SHlkZXJhYmFkMRMwEQYDVQQKDApTZWN1cmVQYXJrMQwwCgYDVQQLDANJb1QxFjAU
+BgNVBAMMDVNlY3VyZVBhcmsgQ0EwHhcNMjYwMzI5MDcyOTM2WhcNMjcwMzI5MDcy
+OTM2WjBwMQswCQYDVQQGEwJJTjESMBAGA1UECAwJVGVsYW5nYW5hMRIwEAYDVQQH
+DAlIeWRlcmFiYWQxEzARBgNVBAoMClNlY3VyZVBhcmsxDDAKBgNVBAsMA0lvVDEW
+MBQGA1UEAwwNU2VjdXJlUGFyayBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCC
+AQoCggEBAMCAyB9V22VAyg7xvqARxIqGIMbdi9G+7Ssy+h25935aaSEXvJjRQSFv
+VYbd0I/MWpo2ddVqdrO9RzE1KKk4EEdjk4GSnneN/R00acIy+jnEoPG/jHxpWV8q
+1kDqvta7g6I3KvL2znJtqmXZUkNNA7Bk6dan6YBPu3/czP+qr8QRMnqXc/m3Cepa
+1sBuC6/SUIUpQXfmG/EoJvyb/EthV6NH9Stki6+Bvn/uN+U0CYQoN/J1PQsgmHg/
+AvbpYfbpXwSuGgi2NDgWMWr+Nd1ZryccA5UNsgpbH3L3Ty15dMrcqkcIhM3yw+B6
+fwAE3eVEjidj7UzhARW2iWVliKgVxTECAwEAAaNTMFEwHQYDVR0OBBYEFI1jwSBn
+uz46jiegkL7AMgF2K41FMB8GA1UdIwQYMBaAFI1jwSBnuz46jiegkL7AMgF2K41F
+MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAEGh6Y+bbxbqCHFS
+5nTsxQZ/BvZn1GMhpdmUy5j3B090yYgCxIFrJjv+iK+mhKYvA+i/0vFC3naoSyth
+xOdwxWR2ZzzJbfQ5xxtHWORuGVusMcN69RDEZkzEmsXZH7dhbMHvgZMOTRNdgPK4
+SW0w+VtuqYJXVAuhTGhznJAIQx7oqwUDgjnvPpck+WDHXBebPjbqSBcBXbGJzcJO
+TmvGrMTy/SnyGKyVYH1WYgq6zFyHjBTNuQpma320ETmFFCN9srlQHrs96FVJ7aH3
+kVDEogmnLkuScAniUMQl8RCo1p6O6w/svbEsJNaOD5ifz3KMWH4GnUeiEsrCTPwL
+bWGKQ/4=
+-----END CERTIFICATE-----
+)EOF";
+
+// ================= GPIO =================
+#define SERVO_ENTRY  25
+#define SERVO_EXIT   26
+#define IR_EXIT      23
+#define TRIG1  5
+#define ECHO1  18
+#define TRIG2  32
+#define ECHO2  33
+#define TRIG3  4
+#define ECHO3  27
+
+// ================= THRESHOLDS =================
+#define OCCUPIED_THRESHOLD_CM  15
+#define ULTRASONIC_TIMEOUT_US  30000UL
+#define DEBOUNCE_COUNT         5
+#define SENSOR_INTERVAL_MS     2000
+#define GATE_OPEN_DURATION_MS  3000
+
+// ================= OBJECTS =================
+WiFiClientSecure secureClient;
+PubSubClient     mqttClient(secureClient);
+Servo            entryServo;
+Servo            exitServo;
+
+// ================= SLOT STATE =================
+struct SlotState {
+  bool confirmed;
+  int  counter;
+  bool pending;
+};
+SlotState slots[3];
+
+// ================= GATE STATE =================
+bool          gateEntryOpen   = false;
+unsigned long gateEntryOpenAt = 0;
+bool          gateExitOpen    = false;
+unsigned long gateExitOpenAt  = 0;
+
+// ================= TIMER =================
+unsigned long lastSensorPublish = 0;
+
+// ================= HMAC FUNCTION =================
+String generateHMAC(const char* data) {
+  byte hmacResult[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_type_t md_type = MBEDTLS_MD_SHA256;
+
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(md_type), 1);
+  mbedtls_md_hmac_starts(&ctx,
+    (const unsigned char*)hmac_secret, strlen(hmac_secret));
+  mbedtls_md_hmac_update(&ctx,
+    (const unsigned char*)data, strlen(data));
+  mbedtls_md_hmac_finish(&ctx, hmacResult);
+  mbedtls_md_free(&ctx);
+
+  // convert bytes to hex string
+  String result = "";
+  for (int i = 0; i < 32; i++) {
+    if (hmacResult[i] < 16) result += "0";
+    result += String(hmacResult[i], HEX);
+  }
+  return result;
+}
+
+// ================= WIFI =================
+void connectWiFi() {
+  Serial.print("Connecting to WiFi");
+  WiFi.begin(ssid, password);
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi connected: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\nWiFi failed — will retry in loop");
+  }
+}
+
+// ================= ULTRASONIC =================
+long readUltrasonic(int trig, int echo) {
+  digitalWrite(trig, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trig, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trig, LOW);
+  long duration = pulseIn(echo, HIGH, ULTRASONIC_TIMEOUT_US);
+  if (duration == 0) return -1;
+  return duration * 0.034 / 2;
+}
+
+// ================= DEBOUNCE =================
+bool updateSlotState(int idx, long distance) {
+  // ignore error readings
+  if (distance < 0) return false;
+
+  // ignore physically impossible readings
+  if (distance < 2) return false;
+
+  // ignore out of range readings
+  if (distance > 400) return false;
+
+  bool reading = (distance < OCCUPIED_THRESHOLD_CM);
+  if (reading == slots[idx].pending) {
+    slots[idx].counter++;
+  } else {
+    slots[idx].pending = reading;
+    slots[idx].counter = 1;
+  }
+  if (slots[idx].counter >= DEBOUNCE_COUNT &&
+      slots[idx].confirmed != slots[idx].pending) {
+    slots[idx].confirmed = slots[idx].pending;
+    slots[idx].counter   = 0;
+    return true;
+  }
+  return false;
+}
+
+// ================= EXIT GATE — IR TRIGGERED =================
+void handleExitGate() {
+  bool carDetected = (digitalRead(IR_EXIT) == LOW);
+
+  if (carDetected && !gateExitOpen) {
+    Serial.println("IR: car detected — opening exit gate");
+    exitServo.write(90);
+    gateExitOpen   = true;
+    gateExitOpenAt = millis();
+
+    if (mqttClient.connected()) {
+      StaticJsonDocument<128> doc;
+      doc["device"] = client_id;
+      doc["event"]  = "CAR_EXITING";
+      char buffer[128];
+      serializeJson(doc, buffer);
+      mqttClient.publish(topic_sensors, buffer);
+      Serial.println("Published CAR_EXITING event");
+    }
+  }
+
+  if (gateExitOpen &&
+      millis() - gateExitOpenAt >= GATE_OPEN_DURATION_MS) {
+    exitServo.write(0);
+    gateExitOpen = false;
+    Serial.println("Exit gate closed");
+  }
+}
+
+// ================= MQTT CALLBACK =================
+void callback(char* topic, byte* payload, unsigned int length) {
+  StaticJsonDocument<128> doc;
+  DeserializationError err = deserializeJson(doc, payload, length);
+  if (err) {
+    Serial.println("CMD parse error: " + String(err.c_str()));
+    return;
+  }
+  const char* action = doc["action"];
+  if (!action) return;
+
+  if (strcmp(action, "OPEN_ENTRY") == 0 && !gateEntryOpen) {
+    Serial.println("CMD: opening entry gate");
+    entryServo.write(90);
+    gateEntryOpen   = true;
+    gateEntryOpenAt = millis();
+  }
+}
+
+// ================= MQTT RECONNECT =================
+void handleMQTT() {
+  if (mqttClient.connected()) return;
+  Serial.print("MQTT reconnecting... ");
+  if (mqttClient.connect(client_id, mqtt_user, mqtt_password)) {
+    Serial.println("connected");
+    mqttClient.subscribe(topic_command);
+  } else {
+    Serial.print("failed, rc=");
+    Serial.println(mqttClient.state());
+    delay(2000);
+  }
+}
+
+// ================= PUBLISH SENSORS WITH HMAC =================
+void publishSensorData() {
+  // step 1 — build data payload
+  StaticJsonDocument<256> dataDoc;
+  dataDoc["device"]    = client_id;
+  dataDoc["S1"]        = slots[0].confirmed;
+  dataDoc["S2"]        = slots[1].confirmed;
+  dataDoc["S3"]        = slots[2].confirmed;
+
+  int occupied = 0;
+  for (int i = 0; i < 3; i++) if (slots[i].confirmed) occupied++;
+  dataDoc["occupied"]  = occupied;
+  dataDoc["timestamp"] = millis();  // for replay attack prevention
+
+  char dataBuffer[256];
+  serializeJson(dataDoc, dataBuffer);
+
+  // step 2 — generate HMAC of data
+  String hmac = generateHMAC(dataBuffer);
+
+  // step 3 — build final payload with data + HMAC
+  StaticJsonDocument<512> finalDoc;
+  finalDoc["data"] = dataDoc;
+  finalDoc["hmac"] = hmac;
+
+  char finalBuffer[512];
+  serializeJson(finalDoc, finalBuffer);
+
+  // step 4 — publish
+  mqttClient.publish(topic_sensors, finalBuffer);
+  Serial.println("Published with HMAC: " + hmac.substring(0, 16) + "...");
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  entryServo.attach(SERVO_ENTRY);
+  exitServo.attach(SERVO_EXIT);
+  entryServo.write(0);
+  exitServo.write(0);
+
+  int trigs[] = {TRIG1, TRIG2, TRIG3};
+  int echos[] = {ECHO1, ECHO2, ECHO3};
+  for (int i = 0; i < 3; i++) {
+    pinMode(trigs[i], OUTPUT);
+    pinMode(echos[i], INPUT);
+  }
+
+  // INPUT_PULLUP prevents false triggers
+  // when IR sensor is not connected
+  pinMode(IR_EXIT, INPUT_PULLUP);
+
+  for (int i = 0; i < 3; i++) {
+    slots[i] = {false, 0, false};
+  }
+
+  connectWiFi();
+  secureClient.setCACert(ca_cert);
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setCallback(callback);
+}
+
+// ================= LOOP =================
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+  }
+
+  handleMQTT();
+  mqttClient.loop();
+
+  if (gateEntryOpen &&
+      millis() - gateEntryOpenAt >= GATE_OPEN_DURATION_MS) {
+    entryServo.write(0);
+    gateEntryOpen = false;
+    Serial.println("Entry gate closed");
+  }
+
+  handleExitGate();
+
+  if (millis() - lastSensorPublish >= SENSOR_INTERVAL_MS) {
+    int trigs[] = {TRIG1, TRIG2, TRIG3};
+    int echos[] = {ECHO1, ECHO2, ECHO3};
+    for (int i = 0; i < 3; i++) {
+      long dist = readUltrasonic(trigs[i], echos[i]);
+      Serial.printf("Sensor %d: %ld cm\n", i+1, dist);
+      bool changed = updateSlotState(i, dist);
+      if (changed) {
+        Serial.printf("Slot %d -> %s\n",
+          i+1, slots[i].confirmed ? "OCCUPIED" : "FREE");
+      }
+    }
+    if (mqttClient.connected()) publishSensorData();
+    lastSensorPublish = millis();
+  }
+}

@@ -1,0 +1,19 @@
+# node modules
+node_modules/
+securepark-server/node_modules/
+securepark-client/node_modules/
+
+# environment files
+.env
+securepark-server/.env
+securepark-client/.env
+
+# certificates
+securepark-server/certs/
+
+# build
+securepark-client/build/
+
+# misc
+.DS_Store
+*.log
